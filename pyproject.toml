@@ -8,6 +8,8 @@ version = "0.3.0"  # the plugin's own release (CHANGELOG.md); the app shows it o
 description = "Bitfinex for Liminal: crypto minute and day bars from 2013, no key."
 readme = "README.md"
 requires-python = ">=3.10"
+# licence: 0BSD (LICENSE, LICENSE.md; D21). No PEP 639 `license` field: it needs setuptools >= 77, and this
+# build asks setuptools >= 68
 # the app it plugs into; which of its releases can load it is the plugin API the plugin declares
 # (PLUGIN.api, checked when the app loads it), not this line
 dependencies = ["liminal-libs>=1.49.0"]
