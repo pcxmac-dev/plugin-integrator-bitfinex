@@ -17,10 +17,12 @@ from datetime import date
 from typing import Iterator
 
 from liminal_libs.config import Tier
+from liminal_libs.errors import SourceError
 from liminal_libs.freshness import Delay
 from liminal_libs.models import Instrument
 from liminal_libs.sources.archive import CRYPTO_PAIRS, EXCHANGE_FRAMES, Archive as _Archive, bounds as _bounds, crypto_pair as _pair
 from liminal_libs.sources.archive import CryptoVenuePlugin
+from liminal_libs.sources.dataset import num
 
 from .apis import APIS
 from .apis import NAME as API_NAME
@@ -33,12 +35,51 @@ TIER = Tier("bitfinex-public", requests_per_minute=20, history_years=None, histo
 PER_RUN, PER_DAY = 300, 2000
 
 BITFINEX_CODES = {"BCH": "BCHN"}  # Bitfinex's own names for a few coins
+# One window's pages, and the rows kept from one answer, apart from the run's request budget.
+# Minute candles since 2013 are about 720 pages of 10,000. 1,000 covers that pull and still stops
+# a window whose bounds keep moving. Bitfinex returns at most 10,000 candles a request; a larger
+# answer is not kept.
+MAX_PAGES = 1000
+MAX_ROWS = 10_000
+_CANDLE = 6  # MTS, OPEN, CLOSE, HIGH, LOW, VOLUME
 
 
 def bitfinex_symbol(base: str, quote: str) -> str:
     """Bitfinex's trading pair: tBTCUSD, but tDOGE:USD where a code is longer than three letters."""
     base, quote = BITFINEX_CODES.get(base, base), BITFINEX_CODES.get(quote, quote)
     return f"t{base}:{quote}" if len(base) > 3 or len(quote) > 3 else f"t{base}{quote}"
+
+
+def _refuse(ticker, lo: int, hi: int, detail: str) -> SourceError:
+    """Provider, the window asked ([lo, hi] ms), and why. Status 0: not an HTTP failure to retry."""
+    return SourceError(0, f"bitfinex: candles for {ticker} in [{lo}, {hi}] {detail}")
+
+
+def _candle(row) -> tuple[int, float, float, float, float, float] | None:
+    """One candle's six finite numbers (ms, open, close, high, low, volume), or None when it is not."""
+    if not isinstance(row, (list, tuple)) or len(row) < _CANDLE:
+        return None
+    values = [num(row[i]) for i in range(_CANDLE)]
+    if any(v is None for v in values):
+        return None
+    ms, o, c, h, low, v = values
+    return int(ms), o, c, h, low, v
+
+
+def _candles(body, ticker, lo: int, hi: int) -> list[tuple[int, float, float, float, float, float]]:
+    """The answer as candles. A body that is not a list, a short row, or a non-finite field is an
+    invalid page (a source error), never an empty window. More than MAX_ROWS is not kept."""
+    if not isinstance(body, list):
+        raise _refuse(ticker, lo, hi, "are not a candle page")
+    if len(body) > MAX_ROWS:
+        raise _refuse(ticker, lo, hi, f"stopped at {MAX_ROWS} rows; the result is incomplete")
+    out = []
+    for row in body:
+        candle = _candle(row)
+        if candle is None:
+            raise _refuse(ticker, lo, hi, "are not finite candle prices")
+        out.append(candle)
+    return out
 
 
 class BitfinexSource(_Archive):
@@ -70,19 +111,32 @@ class BitfinexSource(_Archive):
         a, b = _bounds(start, end)
         hi = b - 1
         lo = a
+        pages = 0
+        page_limit = limit or self.PAGE
+        path = f"/candles/trade:{frame}:{bitfinex_symbol(base, quote)}/hist"
         while lo <= hi:
-            params = {"start": lo, "end": hi, "limit": limit or self.PAGE, "sort": -1 if descending else 1}
-            rows = self.client.get(f"/candles/trade:{frame}:{bitfinex_symbol(base, quote)}/hist", params) or []
-            bars = [{"t": int(r[0]), "o": float(r[1]), "c": float(r[2]), "h": float(r[3]), "l": float(r[4]),
-                     "v": float(r[5]), "vw": None, "n": None} for r in rows if a <= int(r[0]) < b]
+            if pages >= MAX_PAGES:
+                raise _refuse(ticker, lo, hi, f"stopped at {MAX_PAGES} pages; the result is incomplete")
+            params = {"start": lo, "end": hi, "limit": page_limit, "sort": -1 if descending else 1}
+            candles = _candles(self.client.get(path, params), ticker, lo, hi)
+            pages += 1
+            # A full page whose newest (or oldest) stamp does not move the bound is the same window
+            # again. Stop before giving it out: the span is not finished.
+            full = not limit and len(candles) >= page_limit
+            if full:
+                edge = min(c[0] for c in candles) - 1 if descending else max(c[0] for c in candles) + 1
+                moved = edge < hi if descending else edge > lo
+                if not moved:
+                    raise _refuse(ticker, lo, hi, "did not advance; the result is incomplete")
+            bars = [{"t": t, "o": o, "c": c, "h": h, "l": low, "v": v, "vw": None, "n": None}
+                    for t, o, c, h, low, v in candles if a <= t < b]
             yield bars
-            if limit or len(rows) < (limit or self.PAGE):
+            if not full:
                 return
-            stamps = [int(r[0]) for r in rows]
             if descending:
-                hi = min(stamps) - 1
+                hi = edge
             else:
-                lo = max(stamps) + 1
+                lo = edge
 
     def instrument(self, ticker: str, resolve_exchange: bool = True) -> Instrument:
         base, quote = _pair(ticker)
